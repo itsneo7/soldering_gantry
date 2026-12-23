@@ -2,15 +2,11 @@
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 
-// -----------------------------------------------------------------------------
 // Pin definitions (X, Y, Z)
-// -----------------------------------------------------------------------------
 const int PUL_PINS[3] = {14, 26, 33};
 const int DIR_PINS[3] = {27, 25, 32};
 
-// -----------------------------------------------------------------------------
 // Speed and pulse tuning
-// -----------------------------------------------------------------------------
 const unsigned long STEP_INTERVAL_START_US = 800;
 const unsigned long STEP_INTERVAL_MIN_US = 100;  // Safe speed for 3 simultaneous axes
 const unsigned long STEP_INTERVAL_ACCEL_US = 2;
@@ -23,9 +19,7 @@ const char* password = "password123";
 AsyncWebServer server(80);
 TaskHandle_t MotorTaskHandle = NULL;
 
-// -----------------------------------------------------------------------------
 // Shared state variables
-// -----------------------------------------------------------------------------
 volatile int manualDir[3] = {0, 0, 0};      // 0 = Stop, 1 = Forward, -1 = Reverse
 volatile long currentSteps[3] = {0, 0, 0};  // Tracks live X, Y, and Z steps
 
@@ -50,9 +44,7 @@ enum AutoState {
 
 volatile AutoState autoState = AUTO_IDLE;
 
-// -----------------------------------------------------------------------------
 // Web interface (Manual and Auto tabs)
-// -----------------------------------------------------------------------------
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
@@ -351,9 +343,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
-// -----------------------------------------------------------------------------
 // Helper: generate a single step
-// -----------------------------------------------------------------------------
 void stepAxis(int axis, int dir) {
   digitalWrite(DIR_PINS[axis], (dir > 0) ? HIGH : LOW);
   digitalWrite(PUL_PINS[axis], HIGH);
@@ -363,9 +353,7 @@ void stepAxis(int axis, int dir) {
   currentSteps[axis] += dir;
 }
 
-// -----------------------------------------------------------------------------
 // Core 1: real-time motion controller
-// -----------------------------------------------------------------------------
 void MotorControlTask(void* pvParameters) {
   unsigned long lastStepTime[3] = {0, 0, 0};
   unsigned long stepInterval[3] = {
@@ -465,9 +453,7 @@ void MotorControlTask(void* pvParameters) {
   }
 }
 
-// -----------------------------------------------------------------------------
 // Core 0: Wi-Fi and web server
-// -----------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
 
