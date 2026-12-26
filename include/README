@@ -1,37 +1,657 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ESPAsyncWebServer.h>
 
-This directory is intended for project header files.
+// Axis order: X, Y, Z, Rotation (R)
+const int MOTOR_COUNT = 4;
+const int PUL_PINS[MOTOR_COUNT] = {14, 26, 33, 18};
+const int DIR_PINS[MOTOR_COUNT] = {27, 25, 32, 23};
 
-A header file is a file containing C declarations and macro definitions
-to be shared between several project source files. You request the use of a
-header file in your project source file (C, C++, etc) located in `src` folder
-by including it, with the C preprocessing directive `#include'.
+// RELAY / WIRE FEED CONFIGURATION 
+const int WIRE_FEED_RELAY_PIN = 5;
 
-```src/main.c
+const int RELAY_ACTIVE_LEVEL = LOW;
+const int RELAY_INACTIVE_LEVEL = (RELAY_ACTIVE_LEVEL == HIGH) ? LOW : HIGH;
 
-#include "header.h"
 
-int main (void)
-{
- ...
+const unsigned long WIRE_FEED_MS = 1500UL;
+
+const unsigned long STEP_INTERVAL_START_US = 800;
+const unsigned long STEP_INTERVAL_MIN_US = 100;  // Auto speed for all axes
+const unsigned long STEP_INTERVAL_ACCEL_US = 2;
+const int PULSE_WIDTH_US = 2;
+const unsigned long SOLDER_DWELL_MS = 1500UL;    // Pause at each solder point
+
+const char* ssid = "SolderMachine_AP";
+const char* password = "password123";
+
+AsyncWebServer server(80);
+TaskHandle_t MotorTaskHandle = NULL;
+
+volatile int manualDir[MOTOR_COUNT] = {0, 0, 0, 0};
+volatile long currentSteps[MOTOR_COUNT] = {0, 0, 0, 0};
+
+struct Point {
+  long x;
+  long y;
+  long z;
+  long r;
+};
+
+const int MAX_POINTS = 50;
+Point autoPoints[MAX_POINTS];
+volatile int totalAutoPoints = 0;
+volatile int currentPointIdx = 0;
+
+enum AutoState {
+  AUTO_IDLE,
+  AUTO_MOVE_XYR,
+  AUTO_MOVE_Z_DOWN,
+  AUTO_DWELL,
+  AUTO_MOVE_Z_UP
+};
+
+volatile AutoState autoState = AUTO_IDLE;
+
+volatile bool wireFeedActive = false;
+
+void setWireFeedRelay(bool on) {
+  digitalWrite(WIRE_FEED_RELAY_PIN, on ? RELAY_ACTIVE_LEVEL : RELAY_INACTIVE_LEVEL);
+  wireFeedActive = on;
 }
-```
 
-Including a header file produces the same results as copying the header file
-into each source file that needs it. Such copying would be time-consuming
-and error-prone. With a header file, the related declarations appear
-in only one place. If they need to be changed, they can be changed in one
-place, and programs that include the header file will automatically use the
-new version when next recompiled. The header file eliminates the labor of
-finding and changing all the copies as well as the risk that a failure to
-find one copy will result in inconsistencies within a program.
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>4-Axis Solder Gantry Controller</title>
 
-In C, the convention is to give header files names that end with `.h'.
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      text-align: center;
+      margin: 0;
+      padding: 15px;
+      background: #f4f4f4;
+    }
 
-Read more about using header files in official GCC documentation:
+    .tabs {
+      display: flex;
+      justify-content: center;
+      margin-bottom: 20px;
+    }
 
-* Include Syntax
-* Include Operation
-* Once-Only Headers
-* Computed Includes
+    .tab-btn {
+      padding: 14px 28px;
+      font-size: 18px;
+      font-weight: bold;
+      border: none;
+      cursor: pointer;
+      background: #ddd;
+      color: #333;
+    }
 
-https://gcc.gnu.org/onlinedocs/cpp/Header-Files.html
+    .tab-btn.active {
+      background: #2c3e50;
+      color: #fff;
+    }
+
+    .tab-content {
+      display: none;
+      max-width: 700px;
+      margin: auto;
+      background: #fff;
+      padding: 20px;
+      border-radius: 10px;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
+    }
+
+    .tab-content.active {
+      display: block;
+    }
+
+    .axis-box {
+      border: 1px solid #e0e0e0;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 12px;
+      background: #fafafa;
+    }
+
+    .axis-title {
+      font-weight: bold;
+      font-size: 16px;
+      margin-bottom: 8px;
+      color: #2c3e50;
+    }
+
+    .btn {
+      padding: 14px 16px;
+      font-size: 14px;
+      font-weight: bold;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      margin: 4px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .fwd { background: #2ecc71; }
+    .rev { background: #3498db; }
+    .zero { background: #e67e22; }
+
+    .action {
+      background: #8e44ad;
+      width: 100%;
+      font-size: 16px;
+      margin-top: 10px;
+    }
+
+    .stop {
+      background: #e74c3c;
+      width: 100%;
+      font-size: 16px;
+      margin-top: 10px;
+    }
+
+    .btn:active { opacity: 0.7; }
+
+    .table-wrap { overflow-x: auto; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 15px;
+      min-width: 430px;
+    }
+
+    th, td {
+      border: 1px solid #ddd;
+      padding: 8px;
+      text-align: center;
+    }
+
+    th {
+      background: #2c3e50;
+      color: white;
+    }
+
+    input[type="number"] {
+      width: 75px;
+      max-width: 90%;
+      padding: 6px;
+      text-align: center;
+      font-size: 14px;
+      box-sizing: border-box;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="tabs">
+    <button id="tabManualBtn" class="tab-btn active" onclick="openTab('manual')">
+      MANUAL
+    </button>
+    <button id="tabAutoBtn" class="tab-btn" onclick="openTab('auto')">
+      AUTO
+    </button>
+  </div>
+
+  <!-- Manual tab -->
+  <div id="manual" class="tab-content active">
+    <div class="axis-box">
+      <div class="axis-title">X-AXIS MOTOR</div>
+      <button class="btn fwd"
+              onmousedown="jog(0, 1)" onmouseup="jog(0, 0)"
+              ontouchstart="jog(0, 1)" ontouchend="jog(0, 0)">
+        FORWARD
+      </button>
+      <button class="btn rev"
+              onmousedown="jog(0, -1)" onmouseup="jog(0, 0)"
+              ontouchstart="jog(0, -1)" ontouchend="jog(0, 0)">
+        REVERSE
+      </button>
+      <button class="btn zero" onclick="jog(0, 2)">ZERO X</button>
+    </div>
+
+    <div class="axis-box">
+      <div class="axis-title">Y-AXIS MOTOR</div>
+      <button class="btn fwd"
+              onmousedown="jog(1, 1)" onmouseup="jog(1, 0)"
+              ontouchstart="jog(1, 1)" ontouchend="jog(1, 0)">
+        FORWARD
+      </button>
+      <button class="btn rev"
+              onmousedown="jog(1, -1)" onmouseup="jog(1, 0)"
+              ontouchstart="jog(1, -1)" ontouchend="jog(1, 0)">
+        REVERSE
+      </button>
+      <button class="btn zero" onclick="jog(1, 2)">ZERO Y</button>
+    </div>
+
+    <div class="axis-box">
+      <div class="axis-title">Z-AXIS MOTOR</div>
+      <button class="btn fwd"
+              onmousedown="jog(2, 1)" onmouseup="jog(2, 0)"
+              ontouchstart="jog(2, 1)" ontouchend="jog(2, 0)">
+        FORWARD
+      </button>
+      <button class="btn rev"
+              onmousedown="jog(2, -1)" onmouseup="jog(2, 0)"
+              ontouchstart="jog(2, -1)" ontouchend="jog(2, 0)">
+        REVERSE
+      </button>
+      <button class="btn zero" onclick="jog(2, 2)">ZERO Z</button>
+    </div>
+
+    <div class="axis-box">
+      <div class="axis-title">ROTATION (R) MOTOR</div>
+      <button class="btn fwd"
+              onmousedown="jog(3, 1)" onmouseup="jog(3, 0)"
+              ontouchstart="jog(3, 1)" ontouchend="jog(3, 0)">
+        FORWARD
+      </button>
+      <button class="btn rev"
+              onmousedown="jog(3, -1)" onmouseup="jog(3, 0)"
+              ontouchstart="jog(3, -1)" ontouchend="jog(3, 0)">
+        REVERSE
+      </button>
+      <button class="btn zero" onclick="jog(3, 2)">ZERO R</button>
+    </div>
+  </div>
+
+  <!-- Automatic sequence tab -->
+  <div id="auto" class="tab-content">
+    <label><b>Number of Solder Points (N):</b></label>
+    <br><br>
+
+    <input type="number" id="numPoints" min="1" max="50" value="3">
+    <button class="btn rev" onclick="generateTable()">Set Points</button>
+
+    <div class="table-wrap" id="tableContainer"></div>
+
+    <button class="btn action" onclick="startAuto()">
+      START AUTO SEQUENCE
+    </button>
+    <button class="btn stop" onclick="stopAll()">
+      EMERGENCY STOP
+    </button>
+  </div>
+
+  <script>
+    function openTab(tabName) {
+      document.querySelectorAll('.tab-content').forEach((el) => {
+        el.classList.remove('active');
+      });
+
+      document.querySelectorAll('.tab-btn').forEach((el) => {
+        el.classList.remove('active');
+      });
+
+      document.getElementById(tabName).classList.add('active');
+      const buttonId = tabName === 'manual' ? 'tabManualBtn' : 'tabAutoBtn';
+      document.getElementById(buttonId).classList.add('active');
+    }
+
+    function jog(axis, dir) {
+      fetch(`/manual?axis=${axis}&dir=${dir}`);
+    }
+
+    function generateTable() {
+      const n = parseInt(document.getElementById('numPoints').value);
+
+      if (isNaN(n) || n < 1 || n > 50) {
+        return alert('Enter a number between 1 and 50');
+      }
+
+      let html = '<table><tr><th>Point</th><th>X (Steps)</th>' +
+                 '<th>Y (Steps)</th><th>Z (Steps)</th><th>R (Steps)</th></tr>';
+
+      for (let i = 1; i <= n; i++) {
+        html += `<tr>
+          <td><b>P${i}</b></td>
+          <td><input type="number" id="x_${i}" value="0"></td>
+          <td><input type="number" id="y_${i}" value="0"></td>
+          <td><input type="number" id="z_${i}" value="0"></td>
+          <td><input type="number" id="r_${i}" value="0"></td>
+        </tr>`;
+      }
+
+      html += '</table>';
+      document.getElementById('tableContainer').innerHTML = html;
+    }
+
+    function startAuto() {
+      const n = parseInt(document.getElementById('numPoints').value);
+      let payload = '';
+
+      for (let i = 1; i <= n; i++) {
+        const xElement = document.getElementById(`x_${i}`);
+        if (!xElement) {
+          return alert("Click 'Set Points' first!");
+        }
+
+        const x = xElement.value || 0;
+        const y = document.getElementById(`y_${i}`).value || 0;
+        const z = document.getElementById(`z_${i}`).value || 0;
+        const r = document.getElementById(`r_${i}`).value || 0;
+
+        payload += `${x},${y},${z},${r};`;
+      }
+
+      fetch(`/auto?data=${encodeURIComponent(payload)}`);
+    }
+
+    function stopAll() {
+      fetch('/stop');
+    }
+
+    window.onload = generateTable;
+  </script>
+</body>
+</html>
+)rawliteral";
+
+void stepAxis(int axis, int dir) {
+  digitalWrite(DIR_PINS[axis], (dir > 0) ? HIGH : LOW);
+  digitalWrite(PUL_PINS[axis], HIGH);
+  delayMicroseconds(PULSE_WIDTH_US);
+  digitalWrite(PUL_PINS[axis], LOW);
+  currentSteps[axis] += dir;
+}
+
+// MOTOR CONTROL TASK (CORE 1) 
+void MotorControlTask(void* pvParameters) {
+  unsigned long lastStepTime[MOTOR_COUNT] = {0, 0, 0, 0};
+  unsigned long stepInterval[MOTOR_COUNT] = {
+    STEP_INTERVAL_START_US,
+    STEP_INTERVAL_START_US,
+    STEP_INTERVAL_START_US,
+    STEP_INTERVAL_START_US
+  };
+
+  unsigned long dwellStartTime = 0;
+  unsigned long wireFeedStartTime = 0;
+
+  for (;;) {
+    const unsigned long nowUs = micros();
+    const unsigned long nowMs = millis();
+
+    //  AUTOMATIC MODE 
+    if (autoState != AUTO_IDLE) {
+      if (currentPointIdx >= totalAutoPoints) {
+        setWireFeedRelay(false);
+        autoState = AUTO_IDLE;
+      } else {
+        const Point target = autoPoints[currentPointIdx];
+
+        if (autoState == AUTO_MOVE_XYR) {
+          // Move X, Y and rotation together. Z remains at its clearance position.
+          const int axesToMove[3] = {0, 1, 3};
+          const long targets[3] = {target.x, target.y, target.r};
+          bool allDone = true;
+
+          for (int i = 0; i < 3; i++) {
+            const int axis = axesToMove[i];
+            const long position = currentSteps[axis];
+
+            if (position != targets[i]) {
+              allDone = false;
+              if (nowUs - lastStepTime[axis] >= STEP_INTERVAL_MIN_US) {
+                stepAxis(axis, (targets[i] > position) ? 1 : -1);
+                lastStepTime[axis] = nowUs;
+              }
+            }
+          }
+
+          if (allDone) {
+            autoState = AUTO_MOVE_Z_DOWN;
+          }
+        }
+        else if (autoState == AUTO_MOVE_Z_DOWN) {
+          if (currentSteps[2] != target.z) {
+            if (nowUs - lastStepTime[2] >= STEP_INTERVAL_MIN_US) {
+              stepAxis(2, (target.z > currentSteps[2]) ? 1 : -1);
+              lastStepTime[2] = nowUs;
+            }
+          } else {
+            // Start the dwell and wire feed at the SAME time.
+            dwellStartTime = nowMs;
+            wireFeedStartTime = nowMs;
+            setWireFeedRelay(true);
+            autoState = AUTO_DWELL;
+            Serial.println("Solder dwell started: wire feeder ON.");
+          }
+        }
+        else if (autoState == AUTO_DWELL) {
+          // The feeder runs concurrently with the solder dwell.
+          if (wireFeedActive && nowMs - wireFeedStartTime >= WIRE_FEED_MS) {
+            setWireFeedRelay(false);
+            Serial.println("Wire feed complete: wire feeder OFF.");
+          }
+
+          // Retract only after BOTH the dwell and the wire-feed interval are complete.
+          const bool dwellComplete =
+              (nowMs - dwellStartTime >= SOLDER_DWELL_MS);
+
+          if (dwellComplete && !wireFeedActive) {
+            autoState = AUTO_MOVE_Z_UP;
+            Serial.println("Solder dwell complete: retracting Z.");
+          } else {
+            vTaskDelay(pdMS_TO_TICKS(1));
+          }
+        }
+        else if (autoState == AUTO_MOVE_Z_UP) {
+          if (currentSteps[2] != 0) {
+            // Retract Z to the 0-step clearance position.
+            if (nowUs - lastStepTime[2] >= STEP_INTERVAL_MIN_US) {
+              stepAxis(2, (0 > currentSteps[2]) ? 1 : -1);
+              lastStepTime[2] = nowUs;
+            }
+          } else {
+            currentPointIdx++;
+
+            if (currentPointIdx >= totalAutoPoints) {
+              autoState = AUTO_IDLE;
+              setWireFeedRelay(false);
+              Serial.println("Automatic sequence completed.");
+            } else {
+              autoState = AUTO_MOVE_XYR;
+            }
+          }
+        }
+      }
+    }
+    // MANUAL 
+    else {
+      bool anyMotorMoving = false;
+
+      for (int i = 0; i < MOTOR_COUNT; i++) {
+        if (manualDir[i] != 0) {
+          anyMotorMoving = true;
+
+          if (nowUs - lastStepTime[i] >= stepInterval[i]) {
+            stepAxis(i, manualDir[i]);
+            lastStepTime[i] = nowUs;
+
+            if (stepInterval[i] > STEP_INTERVAL_MIN_US) {
+              const unsigned long remaining =
+                  stepInterval[i] - STEP_INTERVAL_MIN_US;
+
+              stepInterval[i] -=
+                  (remaining > STEP_INTERVAL_ACCEL_US)
+                      ? STEP_INTERVAL_ACCEL_US
+                      : remaining;
+            }
+          }
+        } else {
+          stepInterval[i] = STEP_INTERVAL_START_US;
+          digitalWrite(PUL_PINS[i], LOW);
+        }
+      }
+
+      if (!anyMotorMoving) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+      }
+    }
+  }
+}
+
+// WEB SERVER (CORE 0) 
+void setup() {
+  Serial.begin(115200);
+
+  digitalWrite(WIRE_FEED_RELAY_PIN, RELAY_INACTIVE_LEVEL);
+  pinMode(WIRE_FEED_RELAY_PIN, OUTPUT);
+  setWireFeedRelay(false);
+
+  for (int i = 0; i < MOTOR_COUNT; i++) {
+    pinMode(PUL_PINS[i], OUTPUT);
+    pinMode(DIR_PINS[i], OUTPUT);
+    digitalWrite(PUL_PINS[i], LOW);
+    digitalWrite(DIR_PINS[i], LOW);
+  }
+
+  xTaskCreatePinnedToCore(
+      MotorControlTask,
+      "MotorTask",
+      6000,
+      NULL,
+      1,
+      &MotorTaskHandle,
+      1
+  );
+
+  WiFi.softAP(ssid, password);
+  Serial.print("AP Ready. IP: ");
+  Serial.println(WiFi.softAPIP());
+
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->send_P(200, "text/html", index_html);
+  });
+
+  server.on("/manual", HTTP_GET, [](AsyncWebServerRequest* request) {
+    if (request->hasParam("axis") && request->hasParam("dir")) {
+      const int axis = request->getParam("axis")->value().toInt();
+      const int dir = request->getParam("dir")->value().toInt();
+
+      if (axis >= 0 && axis < MOTOR_COUNT) {
+        autoState = AUTO_IDLE;
+        setWireFeedRelay(false);
+
+        if (dir == 2) {
+          manualDir[axis] = 0;
+          currentSteps[axis] = 0;
+          Serial.printf("Axis %d zeroed.\n", axis);
+        } else if (dir == -1 || dir == 0 || dir == 1) {
+          manualDir[axis] = dir;
+        }
+      }
+    }
+
+    request->send(200, "text/plain", "OK");
+  });
+
+  server.on("/auto", HTTP_GET, [](AsyncWebServerRequest* request) {
+    if (request->hasParam("data")) {
+      const String data = request->getParam("data")->value();
+      int count = 0;
+      int startIdx = 0;
+
+      while (startIdx < data.length() && count < MAX_POINTS) {
+        const int semiIdx = data.indexOf(';', startIdx);
+        if (semiIdx == -1) {
+          break;
+        }
+
+        const String row = data.substring(startIdx, semiIdx);
+        const int comma1 = row.indexOf(',');
+        const int comma2 = row.indexOf(',', comma1 + 1);
+        const int comma3 = row.indexOf(',', comma2 + 1);
+
+        if (comma1 != -1 && comma2 != -1) {
+          autoPoints[count].x = row.substring(0, comma1).toInt();
+          autoPoints[count].y = row.substring(comma1 + 1, comma2).toInt();
+
+          if (comma3 != -1) {
+            autoPoints[count].z = row.substring(comma2 + 1, comma3).toInt();
+            autoPoints[count].r = row.substring(comma3 + 1).toInt();
+          } else {
+            autoPoints[count].z = row.substring(comma2 + 1).toInt();
+            autoPoints[count].r = currentSteps[3];
+          }
+
+          count++;
+        }
+
+        startIdx = semiIdx + 1;
+      }
+
+      if (count > 0) {
+        for (int i = 0; i < MOTOR_COUNT; i++) {
+          manualDir[i] = 0;
+        }
+
+        setWireFeedRelay(false);
+        totalAutoPoints = count;
+        currentPointIdx = 0;
+        autoState = AUTO_MOVE_XYR;
+
+        Serial.printf("Started auto sequence with %d points.\n", count);
+      }
+    }
+
+    request->send(200, "text/plain", "OK");
+  });
+
+  // Emergency stop: stop all axes and switch the wire feeder OFF.
+  server.on("/stop", HTTP_GET, [](AsyncWebServerRequest* request) {
+    autoState = AUTO_IDLE;
+
+    for (int i = 0; i < MOTOR_COUNT; i++) {
+      manualDir[i] = 0;
+      digitalWrite(PUL_PINS[i], LOW);
+    }
+
+    setWireFeedRelay(false);
+    Serial.println("EMERGENCY STOP TRIGGERED. Wire feeder OFF.");
+    request->send(200, "text/plain", "STOPPED");
+  });
+
+  server.begin();
+}
+
+// POSITION MONITOR 
+void loop() {
+  static long lastSteps[MOTOR_COUNT] = {0, 0, 0, 0};
+  static unsigned long lastPrint = 0;
+
+  if (millis() - lastPrint >= 250) {
+    bool positionChanged = false;
+
+    for (int i = 0; i < MOTOR_COUNT; i++) {
+      if (currentSteps[i] != lastSteps[i]) {
+        positionChanged = true;
+        break;
+      }
+    }
+
+    if (positionChanged) {
+      Serial.printf(
+          "Pos -> X: %ld | Y: %ld | Z: %ld | R: %ld\n",
+          currentSteps[0],
+          currentSteps[1],
+          currentSteps[2],
+          currentSteps[3]
+      );
+
+      for (int i = 0; i < MOTOR_COUNT; i++) {
+        lastSteps[i] = currentSteps[i];
+      }
+    }
+
+    lastPrint = millis();
+  }
+}
